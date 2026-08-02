@@ -1,24 +1,21 @@
-import os
-from dotenv import load_dotenv
-from qdrant_client import QdrantClient
+from qdrant_client import QdrantClient, models
 
-# Load the keys from your .env file
-load_dotenv()
+client = QdrantClient(url="http://localhost:6333") # Or your Qdrant URL
+collection_name = "knowledge_base"
 
-print("Attempting to connect to Qdrant Cloud...")
-
-try:
-    # Connect to the cloud database
-    client = QdrantClient(
-        url=os.getenv("QDRANT_URL"),
-        api_key=os.getenv("QDRANT_API_KEY")
-    )
-    
-    # Fetch the list of collections (tables) to prove it works
-    collections = client.get_collections()
-    print("\n✅ Success! Connected to Qdrant Cloud perfectly.")
-    print(f"Current collections: {collections.collections}")
-    
-except Exception as e:
-    print(f"\n❌ Connection failed. Error: {e}")
-    
+# Create a collection with BOTH dense and sparse vectors
+client.create_collection(
+    collection_name=collection_name,
+    vectors_config={
+        "dense": models.VectorParams(
+            distance=models.Distance.COSINE,
+            size=384, # Adjust this to match your dense model size (e.g., all-MiniLM-L6-v2)
+        ),
+    },
+    sparse_vectors_config={
+        "sparse": models.SparseVectorParams(
+            modifier=models.Modifier.IDF
+        )
+    }
+)
+print("Hybrid collection created!")

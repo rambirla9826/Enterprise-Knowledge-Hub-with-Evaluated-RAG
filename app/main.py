@@ -4,10 +4,15 @@ import pypdf
 import pandas as pd
 from fastapi import FastAPI, HTTPException, UploadFile, File, Form
 from pydantic import BaseModel
-from qdrant_client.http.models import PointStruct, Filter, FieldCondition, MatchValue
+from qdrant_client import models as qdrant_models
 
 from app.db.qdrant import client
-from app.services.llm import get_embedding, generate_rag_answer  # Updated import
+from app.services.llm import generate_rag_answer  # get_embedding removed (FastEmbed handles it)
+
+# --- HYBRID SEARCH CONFIGURATION ---
+# Configure Qdrant Client to use FastEmbed for both Dense (Semantic) and Sparse (Keyword) models
+client.set_model("sentence-transformers/all-MiniLM-L6-v2")
+client.set_sparse_model("Qdrant/bm25")
 
 app = FastAPI(title="Enterprise Knowledge Hub API")
 
@@ -36,28 +41,20 @@ class AskRequest(BaseModel):
 @app.post("/ingest")
 async def ingest_document(doc: Document):
     """
-    Takes raw text, converts it to a vector via Gemini, 
+    Takes raw text, converts it to dense and sparse vectors via FastEmbed, 
     and saves it to Qdrant Cloud.
     """
     try:
-        vector = get_embedding(doc.text)
-        doc_id = str(uuid.uuid4())
-        
-        client.upsert(
+        # client.add() automatically generates dense and sparse embeddings
+        client.add(
             collection_name="knowledge_hub",
-            points=[
-                PointStruct(
-                    id=doc_id,
-                    vector=vector,
-                    payload={"text": doc.text, **doc.metadata}
-                )
-            ]
+            documents=[doc.text],
+            metadata=[doc.metadata]
         )
         
         return {
             "status": "success",
-            "message": "Document embedded and stored successfully!",
-            "document_id": doc_id
+            "message": "Document embedded (Hybrid) and stored successfully!"
         }
         
     except Exception as e:
@@ -71,7 +68,7 @@ async def upload_file(
 ):
     """
     Accepts PDF or CSV files, extracts text page-by-page or row-by-row,
-    generates embeddings, and upserts them into Qdrant.
+    generates hybrid embeddings, and adds them into Qdrant.
     """
     try:
         contents = await file.read()
@@ -113,28 +110,20 @@ async def upload_file(
         if not chunks:
             return {"status": "warning", "message": "No readable text found in file."}
 
-        # 3. Vectorize and prepare points for Qdrant
-        points = []
-        for chunk in chunks:
-            vector = get_embedding(chunk["text"])
-            doc_id = str(uuid.uuid4())
-            points.append(
-                PointStruct(
-                    id=doc_id,
-                    vector=vector,
-                    payload={"text": chunk["text"], **chunk["metadata"]}
-                )
-            )
+        # 3. Separate text and metadata for Qdrant client.add()
+        texts = [chunk["text"] for chunk in chunks]
+        metadatas = [chunk["metadata"] for chunk in chunks]
 
-        # 4. Upsert all chunks into Qdrant
-        client.upsert(
+        # 4. Add all chunks into Qdrant (Auto-generates Hybrid Vectors)
+        client.add(
             collection_name="knowledge_hub",
-            points=points
+            documents=texts,
+            metadata=metadatas
         )
 
         return {
             "status": "success",
-            "message": f"Successfully vectorized and stored {len(chunks)} chunks from '{file.filename}'!",
+            "message": f"Successfully vectorized (Hybrid) and stored {len(chunks)} chunks from '{file.filename}'!",
             "total_chunks": len(chunks)
         }
 
@@ -147,40 +136,38 @@ async def upload_file(
 @app.post("/search")
 async def search_documents(req: SearchRequest):
     """
-    Takes a user's question, embeds it, and finds the 
-    most relevant documents in the Qdrant database.
+    Takes a user's question, embeds it natively, and finds the 
+    most relevant documents in the Qdrant database using RRF Hybrid Search.
     """
     try:
-        # 1. Convert the user's question into a mathematical vector
-        query_vector = get_embedding(req.query)
-        
-        # 2. Prepare metadata filter if provided
+        # 1. Prepare metadata filter if provided
         query_filter = None
         if req.department:
-            query_filter = Filter(
+            query_filter = qdrant_models.Filter(
                 must=[
-                    FieldCondition(
+                    qdrant_models.FieldCondition(
                         key="department",
-                        match=MatchValue(value=req.department)
+                        match=qdrant_models.MatchValue(value=req.department)
                     )
                 ]
             )
         
-        # 3. Perform a similarity search in Qdrant
-        search_results = client.query_points(
+        # 2. Perform a Hybrid similarity search (client.query handles RRF automatically)
+        search_results = client.query(
             collection_name="knowledge_hub",
-            query=query_vector,
+            query_text=req.query,
             query_filter=query_filter,
             limit=req.limit
-        ).points
+        )
         
-        # 4. Format the results into a clean, readable list
+        # 3. Format the results into a clean, readable list
         formatted_results = []
         for hit in search_results:
+            # QueryResponse objects use .document and .metadata directly
             formatted_results.append({
-                "score": hit.score,  # Higher score = better match
-                "text": hit.payload.get("text", ""),
-                "metadata": {k: v for k, v in hit.payload.items() if k != "text"}
+                "score": hit.score,  
+                "text": hit.document,
+                "metadata": {k: v for k, v in hit.metadata.items() if k != "document"}
             })
             
         return {
@@ -195,41 +182,39 @@ async def search_documents(req: SearchRequest):
 @app.post("/ask")
 async def ask_question(req: AskRequest):
     """
-    Retrieves relevant documents from Qdrant and uses 
+    Retrieves relevant documents using Hybrid Search and uses 
     Gemini to generate a natural language response.
     """
     try:
-        # 1. Convert the user's question into a vector
-        query_vector = get_embedding(req.query)
-
-        # 2. Prepare metadata filter if provided
+        # 1. Prepare metadata filter if provided
         query_filter = None
         if req.department:
-            query_filter = Filter(
+            query_filter = qdrant_models.Filter(
                 must=[
-                    FieldCondition(
+                    qdrant_models.FieldCondition(
                         key="department",
-                        match=MatchValue(value=req.department)
+                        match=qdrant_models.MatchValue(value=req.department)
                     )
                 ]
             )
 
-        # 3. Search Qdrant for matching documents
-        search_results = client.query_points(
+        # 2. Search Qdrant for matching documents using Hybrid Search
+        search_results = client.query(
             collection_name="knowledge_hub",
-            query=query_vector,
+            query_text=req.query,
             query_filter=query_filter,
             limit=req.limit
-        ).points
+        )
 
-        # 4. Extract text payloads and metadata citations
+        # 3. Extract text payloads and metadata citations
         retrieved_texts = []
         sources = []
         for hit in search_results:
-            text = hit.payload.get("text", "")
+            # QueryResponse objects use .document and .metadata directly
+            text = hit.document
             if text:
                 retrieved_texts.append(text)
-                sources.append({k: v for k, v in hit.payload.items() if k != "text"})
+                sources.append({k: v for k, v in hit.metadata.items() if k != "document"})
 
         if not retrieved_texts:
             return {
@@ -238,7 +223,7 @@ async def ask_question(req: AskRequest):
                 "sources": []
             }
 
-        # 5. Generate conversational answer with Gemini
+        # 4. Generate conversational answer with Gemini
         answer = generate_rag_answer(query=req.query, retrieved_texts=retrieved_texts)
 
         return {
