@@ -1,0 +1,1 @@
+Enterprise Knowledge Hub Policy: The primary goal of our new system is to centralize document retrieval using hybrid search. All employees in the General department must upload their weekly reports to this system by Friday at 5 PM. The system evaluates AI hallucination in real-time.
