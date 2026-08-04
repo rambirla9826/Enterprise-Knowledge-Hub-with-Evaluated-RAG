@@ -46,7 +46,7 @@ def generate_rag_answer(query: str, retrieved_texts: list[str]) -> str:
 
     # 3. Call the Gemini text model to generate the response
     response = client.models.generate_content(
-        model='gemini-3.5-flash', 
+        model='gemini-3.5-flash-lite', 
         contents=prompt
     )
     

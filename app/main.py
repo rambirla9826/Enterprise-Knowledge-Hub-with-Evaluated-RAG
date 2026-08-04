@@ -19,10 +19,10 @@ from app.db.postgres import engine, Base, get_db
 from app.db import models
 
 # --- CONFIGURATION ---
-# --- CONFIGURATION ---
 COLLECTION_NAME = "knowledge_hub"
 DENSE_MODEL_NAME = "BAAI/bge-small-en-v1.5"
 SPARSE_MODEL_NAME = "prithivida/Splade_PP_en_v1"
+
 # Initialize FastEmbed Models for Hybrid Search
 dense_model = TextEmbedding(model_name=DENSE_MODEL_NAME)
 sparse_model = SparseTextEmbedding(model_name=SPARSE_MODEL_NAME)
@@ -32,10 +32,23 @@ ranker = Ranker(model_name="ms-marco-MiniLM-L-12-v2", cache_dir="./models")
 
 app = FastAPI(title="Enterprise Knowledge Hub API")
 
-
 # Create all PostgreSQL tables in Neon
 Base.metadata.create_all(bind=engine)
 
+
+# --- HELPER FUNCTION: TEXT CHUNKING ---
+def chunk_text(text: str, chunk_size: int = 1000, overlap: int = 200) -> list[str]:
+    """Splits text into smaller overlapping chunks to avoid token truncation."""
+    chunks = []
+    start = 0
+    text_length = len(text)
+    
+    while start < text_length:
+        end = start + chunk_size
+        chunks.append(text[start:end])
+        start += chunk_size - overlap
+        
+    return chunks
 
 # --- HELPER FUNCTION: SETUP HYBRID COLLECTION ---
 def setup_collection(force_recreate: bool = False):
@@ -59,7 +72,7 @@ def setup_collection(force_recreate: bool = False):
             }
         )
 
-# Reset collection schema on boot to purge the old incompatible layout
+# Reset collection schema on boot to purge old layout if required
 setup_collection(force_recreate=False)
 
 
@@ -137,16 +150,22 @@ async def upload_file(
         if file.filename.endswith(".pdf"):
             pdf_reader = pypdf.PdfReader(io.BytesIO(contents))
             for page_num, page in enumerate(pdf_reader.pages):
-                text = page.extract_text() or ""
-                if text.strip():
-                    chunks.append({
-                        "text": text,
-                        "metadata": {
-                            "source": file.filename,
-                            "page": page_num + 1,
-                            "department": department or "General"
-                        }
-                    })
+                full_page_text = page.extract_text() or ""
+                
+                if full_page_text.strip():
+                    # Break the page into smaller pieces
+                    page_chunks = chunk_text(full_page_text)
+                    
+                    for chunk_index, chunk_str in enumerate(page_chunks):
+                        chunks.append({
+                            "text": chunk_str,
+                            "metadata": {
+                                "source": file.filename,
+                                "page": page_num + 1,
+                                "chunk_id": chunk_index, # Keep track of the piece
+                                "department": department or "General"
+                            }
+                        })
 
         elif file.filename.endswith(".csv"):
             df = pd.read_csv(io.BytesIO(contents))
@@ -364,3 +383,30 @@ async def ask_question(
 
     except Exception as e:
         raise HTTPException(status_code=500, detail=f"Ask endpoint failed: {str(e)}")
+
+
+# --- NEW: EVALUATION LOG RETRIEVAL ENDPOINT ---
+
+@app.get("/logs/{log_id}")
+async def get_evaluation_log(log_id: int, db: Session = Depends(get_db)):
+    """Fetches logged query details and background evaluation scores from Neon DB."""
+    log_entry = db.query(models.QueryLog).filter(models.QueryLog.id == log_id).first()
+    
+    if not log_entry:
+        raise HTTPException(status_code=404, detail=f"Log with ID {log_id} not found.")
+    
+    # Verify if evaluation metrics have been calculated by the background task
+    faith_score = getattr(log_entry, "faithfulness_score", None)
+    relevancy_score = getattr(log_entry, "relevance_score", None) # <-- Fixed attribute name
+    
+    is_evaluated = faith_score is not None
+    
+    return {
+        "log_id": log_entry.id,
+        "query": log_entry.user_query,
+        "answer": log_entry.llm_answer,
+        "department": log_entry.department,
+        "faithfulness_score": faith_score,
+        "answer_relevancy_score": relevancy_score,
+        "status": "Evaluated" if is_evaluated else "Pending Background Evaluation"
+    }
